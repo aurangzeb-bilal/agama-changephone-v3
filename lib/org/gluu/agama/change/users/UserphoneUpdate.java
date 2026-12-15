@@ -1,37 +1,27 @@
 package org.gluu.agama.change.users;
 
-import java.util.HashMap;
 import java.util.Map;
 import org.gluu.agama.change.smschange.PhonenumberUpdate;
 
-
-
 public abstract class UserphoneUpdate {
 
-    public abstract boolean usernamePolicyMatch(String userName);
+    public abstract Map<String, Object> resolveTokenOwner(String accessToken, String uidHint);
 
-    public abstract boolean passwordPolicyMatch(String userPassword);
+    public abstract Map<String, Object> verifyPassword(String inum, String password);
 
-    public abstract String updateUser(Map<String, String> profile) throws Exception;
+    public abstract Map<String, Object> startPhoneVerification(String inum, String newPhone, String verificationMethod);
 
-    public abstract Map<String, String> getUserEntityByInum(String inum);
+    public abstract Map<String, Object> issuePhoneOtp(String inum, String phone, String verificationMethod);
 
-    public abstract boolean isPhoneUnique(String username, String phone);
+    public abstract Map<String, Object> checkOtp(String expected, String provided);
 
-    public abstract String markPhoneAsVerified(String username, String phone);
+    public abstract Map<String, Object> applyPhoneChange(String inum, String phone);
 
-    public abstract Map<String, String> getUserEntityByUsername(String username);
+    public abstract String notifyPhoneChanged(String email, String lang);
 
-    public abstract String getUserInumByUsername(String username);
+    public abstract String syncBackend(String inum);
 
-   // public abstract boolean sendOTPCode(String username, String phone);
-   
-    public abstract boolean sendOTPCode(String username, String phone, String verificationMethod);
-
-    public abstract boolean validateOTPCode(String phone, String code);
-
-    
-    public static UserphoneUpdate getInstance(HashMap config){
-        return  PhonenumberUpdate.getInstance(config);
-    }    
+    public static UserphoneUpdate getInstance(Map<String, String> config) {
+        return PhonenumberUpdate.getInstance(config);
+    }
 }

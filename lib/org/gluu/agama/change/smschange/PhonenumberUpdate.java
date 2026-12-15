@@ -1,59 +1,81 @@
 package org.gluu.agama.change.smschange;
 
-import io.jans.agama.engine.service.FlowService;
+import io.jans.agama.engine.script.LogUtils;
 import io.jans.as.common.model.common.User;
-import io.jans.as.common.service.common.EncryptionService;
+import io.jans.as.common.service.common.ConfigurationService;
 import io.jans.as.common.service.common.UserService;
-import io.jans.orm.exception.operation.EntryNotFoundException;
+import io.jans.as.server.model.common.AbstractToken;
+import io.jans.as.server.model.common.AuthorizationGrant;
+import io.jans.as.server.model.common.AuthorizationGrantList;
+import io.jans.as.server.service.AuthenticationService;
+import io.jans.model.SmtpConfiguration;
+import io.jans.service.CacheService;
+import io.jans.service.MailService;
 import io.jans.service.cdi.util.CdiUtil;
 import io.jans.util.StringHelper;
 
-import org.gluu.agama.change.users.UserphoneUpdate;
-import io.jans.agama.engine.script.LogUtils;
-import java.security.SecureRandom;
-import java.util.*;
-import java.util.stream.Collectors;
-import java.util.regex.Pattern;
-
+import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 
-import io.jans.as.server.service.token.TokenService;
-import io.jans.as.server.model.common.AuthorizationGrant;
-import io.jans.as.server.model.common.AuthorizationGrantList;
-import io.jans.as.server.model.common.AbstractToken;
-
+import org.gluu.agama.change.smtp.*;
+import org.gluu.agama.change.users.UserphoneUpdate;
+import org.gluu.agama.change.xerobee.XerobeeClient;
 
 public class PhonenumberUpdate extends UserphoneUpdate {
 
-    private static final Logger logger = LoggerFactory.getLogger(FlowService.class);
-
     private static final String MAIL = "mail";
     private static final String UID = "uid";
-    private static final String DISPLAY_NAME = "displayName";
-    private static final String GIVEN_NAME = "givenName";
-    private static final String LAST_NAME = "sn";
-    private static final String PASSWORD = "userPassword";
     private static final String INUM_ATTR = "inum";
-    private static final int OTP_LENGTH = 6;
-    private static final int OTP_CODE_LENGTH = 6;
-    private static final String PHONE_VERIFIED = "phoneNumberVerified";
-    private static final String PHONE_NUMBER = "mobile";
-    private static final String EXT_ATTR = "jansExtUid";
     private static final String USER_STATUS = "jansStatus";
-    private static final String EXT_UID_PREFIX = "github:";
     private static final String LANG = "lang";
-    private Map<String, String> flowConfig;
-    private static final SecureRandom RAND = new SecureRandom();
+    private static final String PHONE_NUMBER = "mobile";
+    private static final String PHONE_VERIFIED = "phoneNumberVerified";
 
-    private static final Map<String, String> otpStore = new HashMap<>();
+    private static final SecureRandom RAND = new SecureRandom();
+    private static final int OTP_LENGTH = 6;
+
+    // Limits are per user and kept in the Janssen cache.
+    private static final int MAX_PASSWORD_FAILURES = 6;
+    private static final int PASSWORD_WINDOW_SECONDS = 1800;
+    private static final int MAX_OTP_MESSAGES = 5;
+    private static final int OTP_WINDOW_SECONDS = 3600;
+    private static final int MAX_NUMBER_CHECKS = 10;
+    private static final int NUMBER_WINDOW_SECONDS = 3600;
+    // Same key as the change-email flow, so the two flows share one password limit.
+    private static final String KEY_PW_FAIL = "emailupd_pwfail_";
+    private static final String KEY_OTP_SENT = "phoneupd_otp_";
+    private static final String KEY_NUMBER_CHECK = "phoneupd_check_";
+    private static final Object COUNTER_LOCK = new Object();
+
+    private static final String TOKEN_ERROR = "Access token is invalid or expired";
+    private static final String UNAVAILABLE = "Phone update is not available right now";
+    private static final String TOO_MANY_ATTEMPTS = "Too many attempts. Try again later.";
+    private static final String PHONE_IN_USE = "This phone is already used by another account. Please enter a different one.";
+    private static final String CODE_SENT = "An OTP code has been send to your register mobile number.";
+    private static final String CODE_NOT_SENT = "A new code could not be sent. Use the last code you received.";
+    private static final String FIRST_CODE_NOT_SENT = "The verification code could not be sent. Please try again.";
+    private static final String CODE_INVALID = "Invalid code provided.";
+
+    private static final String TWILIO_API = "https://api.twilio.com/2010-04-01/Accounts/";
+    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
     private static PhonenumberUpdate INSTANCE = null;
+
+    private Map<String, String> flowConfig;
 
     public PhonenumberUpdate() {
     }
@@ -62,233 +84,681 @@ public class PhonenumberUpdate extends UserphoneUpdate {
         if (INSTANCE == null) {
             INSTANCE = new PhonenumberUpdate();
         }
-        // Always update flowConfig to ensure latest config is used
         INSTANCE.flowConfig = config;
         return INSTANCE;
     }
 
-    private UserService getUserService() {
-        return CdiUtil.bean(UserService.class);
-    }
-
-    // validate token starts here
-    public static Map<String, Object> validateBearerToken(String access_token) {
+    // Returns the user the access token belongs to. The uid sent by the app is
+    // optional and must match that user.
+    public Map<String, Object> resolveTokenOwner(String accessToken, String uidHint) {
         Map<String, Object> result = new HashMap<>();
+        result.put("valid", false);
+        result.put("errorMessage", TOKEN_ERROR);
 
         try {
-            if (access_token == null || access_token.trim().isEmpty()) {
-                result.put("valid", false);
+            if (accessToken == null || accessToken.trim().isEmpty()) {
+                LogUtils.log("Phone update refused: no access token");
                 result.put("errorMessage", "Access token is missing");
                 return result;
             }
+            String token = accessToken.trim();
 
-            // Get AuthorizationGrantList service
-            AuthorizationGrantList authorizationGrantList = CdiUtil.bean(AuthorizationGrantList.class);
-            if (authorizationGrantList == null) {
-                result.put("valid", false);
-                result.put("errorMessage", "Service not available");
-                return result;
-            }
-
-            // Get the grant for this token
-            AuthorizationGrant grant = authorizationGrantList.getAuthorizationGrantByAccessToken(access_token.trim());
-
+            AuthorizationGrantList grantList = CdiUtil.bean(AuthorizationGrantList.class);
+            AuthorizationGrant grant = grantList.getAuthorizationGrantByAccessToken(token);
             if (grant == null) {
-                // Token not found
-                result.put("valid", false);
-                result.put("errorMessage", "Access token is invalid or expired");
+                LogUtils.log("Phone update refused: token not found");
                 return result;
             }
 
-            // Get the actual token object to check if it's valid (not expired)
-            AbstractToken tokenObject = grant.getAccessToken(access_token.trim());
-
-            // Check if token is active (exists and is valid)
-            boolean isActive = tokenObject != null && tokenObject.isValid();
-
-            if (isActive) {
-                result.put("valid", true);
-            } else {
-                result.put("valid", false);
-                result.put("errorMessage", "Access token is invalid or expired");
+            AbstractToken tokenObject = grant.getAccessToken(token);
+            if (tokenObject == null || !tokenObject.isValid()) {
+                LogUtils.log("Phone update refused: token expired or revoked");
+                return result;
             }
 
+            // Client credential tokens have no user.
+            User tokenUser = grant.getUser();
+            if (tokenUser == null || StringHelper.isEmpty(tokenUser.getUserId())) {
+                LogUtils.log("Phone update refused: token has no user");
+                return result;
+            }
+
+            User user = getUser(UID, tokenUser.getUserId());
+            if (user == null) {
+                LogUtils.log("Phone update refused: user % not found", tokenUser.getUserId());
+                return result;
+            }
+            String uid = user.getUserId();
+
+            String status = getSingleValuedAttr(user, USER_STATUS);
+            if (status != null && !"active".equalsIgnoreCase(status)) {
+                LogUtils.log("Phone update refused: user % is not active", uid);
+                return result;
+            }
+
+            String hint = uidHint == null ? "" : uidHint.trim();
+            if (hint.equals("undefined") || hint.equals("null")) {
+                hint = "";
+            }
+            if (!hint.isEmpty() && !hint.equalsIgnoreCase(uid)) {
+                String safeHint = hint.replaceAll("[^A-Za-z0-9._@-]", "?");
+                if (safeHint.length() > 64) {
+                    safeHint = safeHint.substring(0, 64);
+                }
+                LogUtils.log("Phone update refused: user % asked for account %", uid, safeHint);
+                return result;
+            }
+
+            result.put("valid", true);
+            result.put("errorMessage", "");
+            result.put(INUM_ATTR, getSingleValuedAttr(user, INUM_ATTR));
+            result.put(UID, uid);
+            result.put(LANG, getSingleValuedAttr(user, LANG));
         } catch (Exception e) {
+            LogUtils.log("Phone update refused: token check failed: %", e.getMessage());
             result.put("valid", false);
-            result.put("errorMessage", "Access token is invalid or expired");
+            result.put("errorMessage", TOKEN_ERROR);
         }
 
         return result;
     }
 
-    // validate token ends here
+    // Checks the current password. Failures are counted per user.
+    public Map<String, Object> verifyPassword(String inum, String password) {
+        Map<String, Object> result = new HashMap<>();
+        result.put("ok", false);
+        result.put("fatal", false);
+        result.put("errorMessage", UNAVAILABLE);
 
-    public boolean passwordPolicyMatch(String userPassword) {
-        String regex = '''^(?=.*[!@#$^&*])[A-Za-z0-9!@#$^&*]{6,}$''';
-        Pattern pattern = Pattern.compile(regex);
-        return pattern.matcher(userPassword).matches();
-    }
+        try {
+            User user = getUser(INUM_ATTR, inum);
+            if (user == null) {
+                result.put("fatal", true);
+                return result;
+            }
+            String uid = user.getUserId();
 
-    public boolean usernamePolicyMatch(String userName) {
-        // Regex: Only alphabets (uppercase and lowercase), minimum 1 character
-        String regex = '''^[A-Za-z]+$''';
-        Pattern pattern = Pattern.compile(regex);
-        return pattern.matcher(userName).matches();
-    }
-
-    public Map<String, String> getUserEntityByMail(String email) {
-        User user = getUser(MAIL, email);
-        boolean local = user != null;
-        LogUtils.log("There is % local account for %", local ? "a" : "no", email);
-
-        if (local) {
-            String uid = getSingleValuedAttr(user, UID);
-            String inum = getSingleValuedAttr(user, INUM_ATTR);
-            String name = getSingleValuedAttr(user, GIVEN_NAME);
-
-            if (name == null) {
-                name = getSingleValuedAttr(user, DISPLAY_NAME);
-                if (name == null && email != null && email.contains("@")) {
-                    name = email.substring(0, email.indexOf("@"));
-                }
+            if (password == null || password.isEmpty()) {
+                result.put("errorMessage", "Password is required");
+                return result;
             }
 
-            // Creating a truly modifiable map
-            Map<String, String> userMap = new HashMap<>();
-            userMap.put(UID, uid);
-            userMap.put(INUM_ATTR, inum);
-            userMap.put("name", name);
-            userMap.put("email", email);
+            // Count the attempt first so parallel requests cannot pass the limit.
+            int attempt = takeAttempt(KEY_PW_FAIL, inum, MAX_PASSWORD_FAILURES, PASSWORD_WINDOW_SECONDS);
+            if (attempt < 0) {
+                LogUtils.log("Phone update locked for user %", uid);
+                result.put("fatal", true);
+                result.put("errorMessage", TOO_MANY_ATTEMPTS);
+                return result;
+            }
 
-            return userMap;
+            AuthenticationService authenticationService = CdiUtil.bean(AuthenticationService.class);
+            if (!authenticationService.authenticate(uid, password)) {
+                LogUtils.log("Phone update: wrong password for user % (attempt %)", uid, attempt);
+                result.put("errorMessage", "Incorrect password");
+                if (attempt >= MAX_PASSWORD_FAILURES) {
+                    result.put("fatal", true);
+                    result.put("errorMessage", TOO_MANY_ATTEMPTS);
+                }
+                return result;
+            }
+            clearCounter(KEY_PW_FAIL, inum);
+
+            result.put("ok", true);
+            result.put("errorMessage", "");
+        } catch (Exception e) {
+            LogUtils.log("Phone update: password check failed: %", e.getMessage());
+            result.put("ok", false);
+            result.put("fatal", true);
+            result.put("errorMessage", UNAVAILABLE);
         }
 
-        return new HashMap<>();
+        return result;
     }
 
-    public Map<String, String> getUserEntityByUsername(String username) {
-        User user = getUser(UID, username);
-        boolean local = user != null;
-        LogUtils.log("There is % local account for %", local ? "a" : "no", username);
+    // Checks the new number and sends the first code to it. The flow calls this
+    // only after verifyPassword passed.
+    public Map<String, Object> startPhoneVerification(String inum, String newPhone, String verificationMethod) {
+        Map<String, Object> result = checkNewPhone(inum, newPhone);
+        result.put("error", "ExceededTheNumberOfAttemptsAllowed");
+        if (!Boolean.TRUE.equals(result.get("ok"))) {
+            return result;
+        }
 
-        if (local) {
+        Map<String, Object> otp = issuePhoneOtp(inum, (String) result.get("phone"), verificationMethod);
+        if (!Boolean.TRUE.equals(otp.get("sent"))) {
+            result.put("ok", false);
+            if (Boolean.TRUE.equals(otp.get("limited"))) {
+                result.put("fatal", true);
+                result.put("error", "ExceededResendAttempts");
+                result.put("errorMessage", TOO_MANY_ATTEMPTS);
+            } else {
+                result.put("errorMessage", FIRST_CODE_NOT_SENT);
+            }
+            return result;
+        }
+
+        result.put("code", otp.get("code"));
+        return result;
+    }
+
+    private Map<String, Object> checkNewPhone(String inum, String newPhone) {
+        Map<String, Object> result = new HashMap<>();
+        result.put("ok", false);
+        result.put("fatal", false);
+        result.put("errorMessage", UNAVAILABLE);
+
+        try {
+            User user = getUser(INUM_ATTR, inum);
+            if (user == null) {
+                result.put("fatal", true);
+                return result;
+            }
+            String uid = user.getUserId();
+
+            String phone = normalizePhone(newPhone);
+            if (phone == null) {
+                result.put("errorMessage", "Enter a valid phone number");
+                return result;
+            }
+
+            // Limits how many numbers one user can test per hour.
+            if (takeAttempt(KEY_NUMBER_CHECK, inum, MAX_NUMBER_CHECKS, NUMBER_WINDOW_SECONDS) < 0) {
+                LogUtils.log("Phone update: number check limit reached for user %", uid);
+                result.put("fatal", true);
+                result.put("errorMessage", TOO_MANY_ATTEMPTS);
+                return result;
+            }
+
+            String currentPhone = normalizePhone(getSingleValuedAttr(user, PHONE_NUMBER));
+            String verified = getSingleValuedAttr(user, PHONE_VERIFIED);
+            if (phone.equals(currentPhone) && "true".equalsIgnoreCase(verified)) {
+                result.put("errorMessage", "This is already your phone number");
+                return result;
+            }
+
+            if (!isPhoneAvailable(uid, phone)) {
+                LogUtils.log("Phone update: number already in use (user %)", uid);
+                result.put("errorMessage", PHONE_IN_USE);
+                return result;
+            }
+
+            if (!phoneAccepted(phone, uid)) {
+                result.put("errorMessage", "This phone number is not accepted");
+                return result;
+            }
+
+            result.put("ok", true);
+            result.put("errorMessage", "");
+            result.put("phone", phone);
+        } catch (Exception e) {
+            LogUtils.log("Phone update: new number check failed: %", e.getMessage());
+            result.put("ok", false);
+            result.put("fatal", true);
+            result.put("errorMessage", UNAVAILABLE);
+        }
+
+        return result;
+    }
+
+    // Sends a code by SMS or WhatsApp. The number of messages is limited per user.
+    public Map<String, Object> issuePhoneOtp(String inum, String phone, String verificationMethod) {
+        Map<String, Object> result = new HashMap<>();
+        result.put("sent", false);
+        result.put("limited", false);
+        result.put("error", "VerificationCodeNotSent");
+        result.put("message", CODE_NOT_SENT);
+
+        try {
+            User user = getUser(INUM_ATTR, inum);
+            if (user == null || StringHelper.isEmpty(phone)) {
+                return result;
+            }
+
+            if (takeAttempt(KEY_OTP_SENT, inum, MAX_OTP_MESSAGES, OTP_WINDOW_SECONDS) < 0) {
+                LogUtils.log("Phone update: code message limit reached for user %", user.getUserId());
+                result.put("limited", true);
+                result.put("error", "ExceededResendAttempts");
+                return result;
+            }
+
+            String lang = normalizeLang(getSingleValuedAttr(user, LANG));
+            String code = generateCode();
+
+            boolean whatsApp = "whatsapp".equalsIgnoreCase(verificationMethod);
+            boolean sent = whatsApp ? sendWhatsApp(phone, code, lang) : sendSms(phone, smsText(code, lang));
+            if (!sent) {
+                LogUtils.log("Phone update: code could not be sent to % for user %", maskPhone(phone), user.getUserId());
+                return result;
+            }
+
+            LogUtils.log("Phone update: code sent to % for user %", maskPhone(phone), user.getUserId());
+            result.put("sent", true);
+            result.put("code", code);
+            result.put("error", "");
+            result.put("message", CODE_SENT);
+        } catch (Exception e) {
+            LogUtils.log("Phone update: could not send code: %", e.getMessage());
+            result.put("sent", false);
+        }
+
+        return result;
+    }
+
+    // Compares the submitted code with the one that was sent.
+    public Map<String, Object> checkOtp(String expected, String provided) {
+        Map<String, Object> result = new HashMap<>();
+        boolean ok = codesMatch(expected, provided);
+        result.put("ok", ok);
+        result.put("errorMessage", ok ? "" : CODE_INVALID);
+        return result;
+    }
+
+    // A missing code on either side never matches.
+    private boolean codesMatch(String expected, String provided) {
+        if (expected == null || provided == null) {
+            return false;
+        }
+        String given = provided.trim();
+        if (expected.length() != OTP_LENGTH || given.length() != OTP_LENGTH) {
+            return false;
+        }
+        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), given.getBytes(StandardCharsets.UTF_8));
+    }
+
+    // Writes the new number and marks it verified. Nothing else is changed.
+    public Map<String, Object> applyPhoneChange(String inum, String phone) {
+        Map<String, Object> result = new HashMap<>();
+        result.put("ok", false);
+
+        try {
+            User user = getUser(INUM_ATTR, inum);
+            if (user == null || StringHelper.isEmpty(phone)) {
+                return result;
+            }
+            if (!isPhoneAvailable(user.getUserId(), phone)) {
+                LogUtils.log("Phone update: number already in use (user %)", user.getUserId());
+                return result;
+            }
+
             String email = getSingleValuedAttr(user, MAIL);
-            String inum = getSingleValuedAttr(user, INUM_ATTR);
-            String name = getSingleValuedAttr(user, GIVEN_NAME);
-            String uid = getSingleValuedAttr(user, UID); // Define uid properly
-            String displayName = getSingleValuedAttr(user, DISPLAY_NAME);
-            String givenName = getSingleValuedAttr(user, GIVEN_NAME);
-            String sn = getSingleValuedAttr(user, LAST_NAME);
             String lang = getSingleValuedAttr(user, LANG);
-            String phone = getSingleValuedAttr(user, PHONE_NUMBER);
 
-            if (name == null) {
-                name = getSingleValuedAttr(user, DISPLAY_NAME);
-                if (name == null && email != null && email.contains("@")) {
-                    name = email.substring(0, email.indexOf("@"));
-                }
+            user.setAttribute(PHONE_NUMBER, phone);
+            user.setAttribute(PHONE_VERIFIED, Boolean.TRUE);
+
+            UserService userService = CdiUtil.bean(UserService.class);
+            user = userService.updateUser(user);
+            if (user == null) {
+                return result;
             }
-            // Creating a modifiable HashMap directly
-            Map<String, String> userMap = new HashMap<>();
-            userMap.put(UID, uid);
-            userMap.put(INUM_ATTR, inum);
-            userMap.put("name", name);
-            userMap.put("email", email);
-            userMap.put(DISPLAY_NAME, displayName);
-            userMap.put(LAST_NAME, sn);
-            userMap.put(LANG, lang);
-            userMap.put(PHONE_NUMBER, phone);
 
-            return userMap;
+            LogUtils.log("Phone updated for user %", inum);
+            result.put("ok", true);
+            result.put("email", email == null ? "" : email);
+            result.put(LANG, lang == null ? "" : lang);
+        } catch (Exception e) {
+            LogUtils.log("Phone update: saving failed: %", e.getMessage());
+            result.put("ok", false);
         }
 
-        return new HashMap<>();
+        return result;
     }
 
-    public String updateUser(Map<String, String> profile) throws Exception {
-        String inum = profile.get(INUM_ATTR);
-        User user = getUser(INUM_ATTR, inum);
-
-        if (user == null) {
-            throw new EntryNotFoundException("User not found for inum: " + inum);
+    // Tells the account's email address that the phone number was changed.
+    public String notifyPhoneChanged(String email, String lang) {
+        if (email == null || email.trim().isEmpty()) {
+            return null;
         }
 
-        // 🔒 Preserve current email and lang
-        String currentEmail = getSingleValuedAttr(user, MAIL);
-        String currentLanguage = getSingleValuedAttr(user, LANG);
+        Map<String, String> template;
+        switch (normalizeLang(lang)) {
+            case "ar":
+                template = PhoneUpdateNoticeAr.get();
+                break;
+            case "es":
+                template = PhoneUpdateNoticeEs.get();
+                break;
+            case "fr":
+                template = PhoneUpdateNoticeFr.get();
+                break;
+            case "id":
+                template = PhoneUpdateNoticeId.get();
+                break;
+            case "pt":
+                template = PhoneUpdateNoticePt.get();
+                break;
+            default:
+                template = PhoneUpdateNoticeEn.get();
+                break;
+        }
+        return sendMail(email.trim(), template) ? "SUCCESS" : null;
+    }
 
-        // ✅ Update UID if provided
-        String newUid = profile.get(UID);
-        if (StringHelper.isNotEmpty(newUid)) {
-            user.setAttribute(UID, newUid);
-            user.setUserId(newUid);
+    // Asks the backend to pull the user's new data from Janssen.
+    public String syncBackend(String inum) {
+        try {
+            String publicKey = flowConfig == null ? null : flowConfig.get("PUBLIC_KEY");
+            String privateKey = flowConfig == null ? null : flowConfig.get("PRIVATE_KEY");
+            if (StringHelper.isEmpty(publicKey) || StringHelper.isEmpty(privateKey)) {
+                LogUtils.log("Phone update: backend sync skipped, keys are not configured");
+                return null;
+            }
+
+            String apiBaseUrl = flowConfig.get("API_BASE_URL");
+            if (StringHelper.isEmpty(apiBaseUrl)) {
+                apiBaseUrl = "https://api.phiwallet.com";
+            }
+
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(privateKey.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] hashBytes = mac.doFinal(inum.getBytes(StandardCharsets.UTF_8));
+            StringBuilder signature = new StringBuilder();
+            for (byte b : hashBytes) {
+                String hex = Integer.toHexString(0xff & b);
+                if (hex.length() == 1) {
+                    signature.append('0');
+                }
+                signature.append(hex);
+            }
+
+            String url = apiBaseUrl.replaceAll("/+\\z", "") + "/v1/webhooks/users/" + inum + "/sync";
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("X-AUTH-CLIENT", publicKey)
+                    .header("X-HMAC-SIGNATURE", signature.toString())
+                    .POST(HttpRequest.BodyPublishers.noBody())
+                    .build();
+            HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+
+            if (response.statusCode() != 200) {
+                LogUtils.log("Phone update: backend sync returned HTTP % for user %", response.statusCode(), inum);
+                return null;
+            }
+            return "SUCCESS";
+        } catch (Exception e) {
+            LogUtils.log("Phone update: backend sync failed for user %: %", inum, e.getMessage());
+            return null;
+        }
+    }
+
+    // Screens the number with Xerobee. Skipped when Xerobee is not configured.
+    private boolean phoneAccepted(String phone, String uid) {
+        if (flowConfig == null || StringHelper.isEmpty(flowConfig.get("XEROBEE_URL"))) {
+            return true;
         }
 
-        // ✅ Always preserve email and lang
-        if (StringHelper.isNotEmpty(currentEmail)) {
-            user.setAttribute(MAIL, currentEmail);
+        Map<String, Object> verdict = XerobeeClient.check(flowConfig, null, phone, "change_phone");
+        if (verdict.get("error") != null) {
+            LogUtils.log("Phone update: Xerobee check failed for user %: %", uid, verdict.get("error"));
         }
-        if (StringHelper.isNotEmpty(currentLanguage)) {
-            user.setAttribute(LANG, currentLanguage);
+        if (Boolean.TRUE.equals(verdict.get("wouldBlock"))) {
+            LogUtils.log("Phone update: Xerobee would block the number for user %", uid);
         }
 
-        // ✅ Save the user
+        boolean allowed = Boolean.TRUE.equals(verdict.get("allowed"));
+        if (!allowed) {
+            LogUtils.log("Phone update: number refused for user % (%)", uid, verdict.get("phoneReason"));
+        }
+        return allowed;
+    }
+
+    // A number is taken when another active account has it. Accounts with no
+    // status count as active.
+    private boolean isPhoneAvailable(String uid, String phone) {
         UserService userService = CdiUtil.bean(UserService.class);
-        user = userService.updateUser(user);
+        // Older records may hold the number without the leading plus.
+        List<String> forms = java.util.Arrays.asList(phone, phone.substring(1));
 
-        if (user == null) {
-            throw new EntryNotFoundException("Updated user not found");
-        }
-
-        return getSingleValuedAttr(user, INUM_ATTR);
-    }
-
-    public Map<String, String> getUserEntityByInum(String inum) {
-        User user = getUser(INUM_ATTR, inum);
-        boolean local = user != null;
-        LogUtils.log("There is % local account for %", local ? "a" : "no", inum);
-
-        if (local) {
-            String email = getSingleValuedAttr(user, MAIL);
-            // String inum = getSingleValuedAttr(user, INUM_ATTR);
-            String name = getSingleValuedAttr(user, GIVEN_NAME);
-            String uid = getSingleValuedAttr(user, UID); // Define uid properly
-            String displayName = getSingleValuedAttr(user, DISPLAY_NAME);
-            String givenName = getSingleValuedAttr(user, GIVEN_NAME);
-            String sn = getSingleValuedAttr(user, LAST_NAME);
-            String userPassword = getSingleValuedAttr(user, PASSWORD);
-            String lang = getSingleValuedAttr(user, LANG);
-
-            if (name == null) {
-                name = getSingleValuedAttr(user, DISPLAY_NAME);
-                if (name == null && email != null && email.contains("@")) {
-                    name = email.substring(0, email.indexOf("@"));
+        for (String form : forms) {
+            List<User> users = userService.getUsersByAttribute(PHONE_NUMBER, form, true, 10);
+            if (users == null) {
+                continue;
+            }
+            for (User other : users) {
+                if (other.getUserId().equalsIgnoreCase(uid)) {
+                    continue;
+                }
+                User fullUser = userService.getUser(other.getUserId(), UID, USER_STATUS);
+                String status = fullUser == null ? null : getSingleValuedAttr(fullUser, USER_STATUS);
+                if (status == null || "active".equalsIgnoreCase(status)) {
+                    return false;
                 }
             }
-            // Creating a modifiable HashMap directly
-            Map<String, String> userMap = new HashMap<>();
-            userMap.put(UID, uid);
-            userMap.put("userId", uid);
-            userMap.put(INUM_ATTR, inum);
-            userMap.put("name", name);
-            userMap.put("email", email);
-            userMap.put(DISPLAY_NAME, displayName);
-            userMap.put(LAST_NAME, sn);
-            userMap.put(PASSWORD, userPassword);
-            userMap.put(LANG, lang);
+        }
+        return true;
+    }
 
-            return userMap;
+    // Returns the number as + followed by 8 to 15 digits, or null if it is not valid.
+    private String normalizePhone(String phone) {
+        if (phone == null) {
+            return null;
+        }
+        String cleaned = phone.trim().replaceAll("[\\s().-]", "");
+        if (cleaned.startsWith("00")) {
+            cleaned = "+" + cleaned.substring(2);
+        }
+        if (!cleaned.startsWith("+")) {
+            cleaned = "+" + cleaned;
+        }
+        String e164 = '''^[+][1-9][0-9]{7,14}$''';
+        return Pattern.compile(e164).matcher(cleaned).matches() ? cleaned : null;
+    }
+
+    private String maskPhone(String phone) {
+        if (phone == null || phone.length() < 7) {
+            return "***";
+        }
+        return phone.substring(0, 4) + "***" + phone.substring(phone.length() - 2);
+    }
+
+    private String generateCode() {
+        StringBuilder code = new StringBuilder();
+        for (int i = 0; i < OTP_LENGTH; i++) {
+            code.append(RAND.nextInt(10));
+        }
+        return code.toString();
+    }
+
+    private String smsText(String code, String lang) {
+        switch (lang) {
+            case "ar":
+                return "رمز التحقق OTP الخاص بك من Phi Wallet هو " + code + ". لا تشاركه مع أي شخص.";
+            case "es":
+                return "Tu código de Phi Wallet es " + code + ". No lo compartas con nadie.";
+            case "fr":
+                return "Votre code Phi Wallet est " + code + ". Ne le partagez avec personne.";
+            case "id":
+                return "Kode Phi Wallet Anda adalah " + code + ". Jangan bagikan kepada siapa pun.";
+            case "pt":
+                return "O seu código da Phi Wallet é " + code + ". Não o partilhe com ninguém.";
+            default:
+                return "Your Phi Wallet OTP is " + code + ". Do not share it with anyone.";
+        }
+    }
+
+    private boolean sendSms(String phone, String message) throws Exception {
+        String fromNumber = getFromNumberForPhone(phone);
+        if (StringHelper.isEmpty(fromNumber)) {
+            LogUtils.log("Phone update: FROM_NUMBER is not configured");
+            return false;
+        }
+        String formBody = "To=" + encode(phone) + "&From=" + encode(fromNumber) + "&Body=" + encode(message);
+        return postToTwilio(formBody);
+    }
+
+    // WhatsApp uses one sender and an approved template per language.
+    private boolean sendWhatsApp(String phone, String code, String lang) throws Exception {
+        String fromNumber = flowConfig.get("FROM_NUMBER_WHATSAPP");
+        if (StringHelper.isEmpty(fromNumber)) {
+            LogUtils.log("Phone update: FROM_NUMBER_WHATSAPP is not configured");
+            return false;
         }
 
-        return new HashMap<>();
+        String contentSid = flowConfig.get("WHATSAPP_CONTENT_SID_" + lang.toUpperCase());
+        if (StringHelper.isEmpty(contentSid)) {
+            contentSid = flowConfig.get("WHATSAPP_CONTENT_SID_EN");
+        }
+        if (StringHelper.isEmpty(contentSid)) {
+            LogUtils.log("Phone update: no WhatsApp template is configured");
+            return false;
+        }
+
+        String variables = "{\"1\":\"" + code + "\"}";
+        String formBody = "To=" + encode("whatsapp:" + phone) + "&From=" + encode("whatsapp:" + fromNumber) + "&ContentSid=" + encode(contentSid) + "&ContentVariables=" + encode(variables);
+        return postToTwilio(formBody);
+    }
+
+    private boolean postToTwilio(String formBody) throws Exception {
+        String accountSid = flowConfig.get("ACCOUNT_SID");
+        String authToken = flowConfig.get("AUTH_TOKEN");
+        if (StringHelper.isEmpty(accountSid) || StringHelper.isEmpty(authToken)) {
+            LogUtils.log("Phone update: Twilio credentials are not configured");
+            return false;
+        }
+        String credentials = Base64.getEncoder().encodeToString((accountSid + ":" + authToken).getBytes(StandardCharsets.UTF_8));
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(TWILIO_API + accountSid + "/Messages.json"))
+                .timeout(Duration.ofSeconds(10))
+                .header("Authorization", "Basic " + credentials)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(formBody))
+                .build();
+        HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            LogUtils.log("Phone update: Twilio returned HTTP %", response.statusCode());
+            return false;
+        }
+        return true;
+    }
+
+    private String encode(String value) throws Exception {
+        return URLEncoder.encode(value, "UTF-8");
+    }
+
+    // Sender by destination: US_COUNTRY_CODES use FROM_NUMBER_US,
+    // RESTRICTED_COUNTRY_CODES use FROM_NUMBER_RESTRICTED_COUNTRIES, the rest use FROM_NUMBER.
+    private String getFromNumberForPhone(String phone) {
+        String defaultFromNumber = flowConfig.get("FROM_NUMBER");
+        Set<String> usCodes = parseCodes(flowConfig.get("US_COUNTRY_CODES"));
+        Set<String> restrictedCodes = parseCodes(flowConfig.get("RESTRICTED_COUNTRY_CODES"));
+
+        Set<String> knownCodes = new HashSet<>();
+        knownCodes.addAll(usCodes);
+        knownCodes.addAll(restrictedCodes);
+
+        String countryCode = extractCountryCode(phone, knownCodes);
+        if (countryCode == null) {
+            return defaultFromNumber;
+        }
+
+        String usFromNumber = flowConfig.get("FROM_NUMBER_US");
+        if (usCodes.contains(countryCode) && !StringHelper.isEmpty(usFromNumber)) {
+            return usFromNumber;
+        }
+
+        String restrictedFromNumber = flowConfig.get("FROM_NUMBER_RESTRICTED_COUNTRIES");
+        if (restrictedCodes.contains(countryCode) && !StringHelper.isEmpty(restrictedFromNumber)) {
+            return restrictedFromNumber;
+        }
+
+        return defaultFromNumber;
+    }
+
+    private Set<String> parseCodes(String commaSeparated) {
+        Set<String> codes = new HashSet<>();
+        if (commaSeparated == null) {
+            return codes;
+        }
+        for (String part : commaSeparated.split(",")) {
+            String code = part.trim();
+            if (!code.isEmpty()) {
+                codes.add(code);
+            }
+        }
+        return codes;
+    }
+
+    // "1" for US and Canada, a configured 3-digit code when it matches, otherwise the first 2 digits.
+    private String extractCountryCode(String phone, Set<String> knownCodes) {
+        String digits = phone.startsWith("+") ? phone.substring(1) : phone;
+        if (digits.length() < 3) {
+            return null;
+        }
+        if (digits.startsWith("1")) {
+            return "1";
+        }
+        String threeDigit = digits.substring(0, 3);
+        if (knownCodes.contains(threeDigit)) {
+            return threeDigit;
+        }
+        return digits.substring(0, 2);
+    }
+
+    private boolean sendMail(String to, Map<String, String> template) {
+        try {
+            ConfigurationService configService = CdiUtil.bean(ConfigurationService.class);
+            SmtpConfiguration smtpConfig = configService.getConfiguration().getSmtpConfiguration();
+            if (smtpConfig == null) {
+                LogUtils.log("SMTP configuration is missing.");
+                return false;
+            }
+
+            String subject = template.get("subject");
+            String htmlBody = template.get("body");
+            String textBody = htmlBody.replaceAll("\\<.*?\\>", "");
+
+            MailService mailService = CdiUtil.bean(MailService.class);
+            boolean sent = mailService.sendMailSigned(
+                    smtpConfig.getFromEmailAddress(),
+                    smtpConfig.getFromName(),
+                    to,
+                    null,
+                    subject,
+                    textBody,
+                    htmlBody);
+
+            if (!sent) {
+                LogUtils.log("Phone update: notice email could not be sent");
+            }
+            return sent;
+        } catch (Exception e) {
+            LogUtils.log("Phone update: notice email failed: %", e.getMessage());
+            return false;
+        }
+    }
+
+    private String normalizeLang(String lang) {
+        return (lang != null && !lang.isEmpty()) ? lang.toLowerCase() : "en";
+    }
+
+    // Returns the attempt number, or -1 when the limit is used up.
+    private int takeAttempt(String prefix, String inum, int limit, int windowSeconds) {
+        synchronized (COUNTER_LOCK) {
+            CacheService cacheService = CdiUtil.bean(CacheService.class);
+            Object value = cacheService.get(prefix + inum);
+            int used = value == null ? 0 : Integer.parseInt(value.toString());
+            if (used >= limit) {
+                return -1;
+            }
+            cacheService.put(windowSeconds, prefix + inum, String.valueOf(used + 1));
+            return used + 1;
+        }
+    }
+
+    private void clearCounter(String prefix, String inum) {
+        CacheService cacheService = CdiUtil.bean(CacheService.class);
+        cacheService.remove(prefix + inum);
     }
 
     private String getSingleValuedAttr(User user, String attribute) {
         Object value = null;
         if (attribute.equals(UID)) {
             value = user.getUserId();
-        } else if (attribute.equals("jansStatus")) {
-            // jansStatus is a first-class field on User — read it directly
+        } else if (attribute.equals(USER_STATUS)) {
             value = user.getStatus() != null ? user.getStatus().getValue() : null;
         } else {
             value = user.getAttribute(attribute, true, false);
@@ -300,554 +770,4 @@ public class PhonenumberUpdate extends UserphoneUpdate {
         UserService userService = CdiUtil.bean(UserService.class);
         return userService.getUserByAttribute(attributeName, value, true);
     }
-
-    public static Map<String, Object> syncUserWithExternal(String inum, Map<String, String> conf) {
-        Map<String, Object> result = new HashMap<>();
-        try {
-            // Load config using CdiUtil or static ConfigService
-            Map<String, String> config = new HashMap<>();
-            if (conf == null) {
-            result.put("status", "error");
-            result.put("message", "Configuration is null");
-            return result;
-        }
-
-            String publicKey = conf.get("PUBLIC_KEY");
-            String privateKey = conf.get("PRIVATE_KEY");
-            String apiBaseUrl = conf.get("API_BASE_URL");
-
-            if (publicKey == null || privateKey == null) {
-                result.put("status", "error");
-                result.put("message", "PUBLIC_KEY or PRIVATE_KEY missing in config");
-                return result;
-            }
-            
-            // Use default API URL if not configured
-            if (apiBaseUrl == null || apiBaseUrl.trim().isEmpty()) {
-                apiBaseUrl = "https://api.phiwallet.com";
-            }
-
-            // Generate HMAC-SHA256 signature (hex lowercase)
-            String signature;
-            try {
-                javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
-                javax.crypto.spec.SecretKeySpec secretKey = new javax.crypto.spec.SecretKeySpec(
-                        privateKey.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                        "HmacSHA256");
-                mac.init(secretKey);
-                byte[] hashBytes = mac.doFinal(inum.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                StringBuilder hex = new StringBuilder();
-                for (byte b : hashBytes) {
-                    String h = Integer.toHexString(0xff & b);
-                    if (h.length() == 1)
-                        hex.append('0');
-                    hex.append(h);
-                }
-                signature = hex.toString().toLowerCase();
-            } catch (Exception ex) {
-                result.put("status", "error");
-                result.put("message", "Failed to generate signature: " + ex.getMessage());
-                return result;
-            }
-
-            // Build webhook URL
-            String url = String.format("%s/v1/webhooks/users/%s/sync", apiBaseUrl, inum);
-
-            // HTTP request
-            HttpClient client = HttpClient.newHttpClient();
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .header("X-AUTH-CLIENT", publicKey)
-                    .header("X-HMAC-SIGNATURE", signature)
-                    .POST(HttpRequest.BodyPublishers.noBody())
-                    .build();
-
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-            System.out.println(String.format("Webhook sync response status: %d, body: %s",
-                    response.statusCode(), response.body()));
-
-            if (response.statusCode() == 200) {
-                result.put("status", "success");
-            } else {
-                result.put("status", "error");
-                result.put("message", response.body());
-            }
-
-            return result;
-
-        } catch (Exception e) {
-            e.printStackTrace();
-            result.put("status", "error");
-            result.put("message", e.getMessage());
-            return result;
-        }
-    }
-
-    public boolean isPhoneVerified(String username) {
-        try {
-            User user = getUserService().getUser(username);
-            if (user == null)
-                return false;
-
-            Object val = user.getAttribute("phoneNumberVerified", true, false);
-            return val != null && Boolean.parseBoolean(val.toString());
-        } catch (Exception e) {
-            logger.error("Error checking phone verification for {}: {}", username, e.getMessage(), e);
-            return false;
-        }
-    }
-
-    public boolean isPhoneUnique(String username, String phone) {
-        try {
-            logger.info("=== isPhoneUnique() called for user: {}, phone: {} ===", username, phone);
-
-            UserService userService = getUserService();
-            if (userService == null) {
-                logger.error("UserService is NULL in isPhoneUnique()");
-                return false;
-            }
-
-            String normalizedPhone = phone.startsWith("+") ? phone : "+" + phone;
-            logger.info("Normalized phone: {}", normalizedPhone);
-
-            List<User> users = userService.getUsersByAttribute("mobile", normalizedPhone, true, 10);
-            logger.info("LDAP search result size: {}", users != null ? users.size() : "NULL");
-
-            if (users != null && !users.isEmpty()) {
-
-                for (User u : users) {
-
-                    if (u.getUserId().equalsIgnoreCase(username)) {
-                        continue;
-                    }
-
-                    User fullUser = userService.getUser(u.getUserId(), "uid", "jansStatus");
-
-                    logger.info("Direct getStatus() = {}", fullUser.getStatus());
-                    logger.info("getAttribute jansStatus = {}", fullUser.getAttribute("jansStatus", true, false));
-
-                    String status = getSingleValuedAttr(fullUser, "jansStatus");
-
-                    logger.info("Found user {} with jansStatus {}", fullUser.getUserId(), status);
-
-                    if (status == null || "active".equalsIgnoreCase(status)) {
-
-                        logger.info("Phone {} already used by ACTIVE user {}", phone, u.getUserId());
-                        return false;
-
-                    }
-                }
-            }
-
-            logger.info("Phone {} allowed (either not exists or user inactive)", phone);
-            return true;
-
-        } catch (Exception e) {
-            logger.error("Error checking phone uniqueness for {}: {}", phone, e.getMessage(), e);
-            return false;
-        }
-    }
-
-    public String getPhoneNumber(String username) {
-        try {
-            User user = getUserService().getUser(username);
-            if (user == null)
-                return null;
-            Object phone = user.getAttribute(PHONE_NUMBER, true, false);
-            return phone != null ? phone.toString() : null;
-        } catch (Exception e) {
-            logger.error("Error fetching phone number for {}: {}", username, e.getMessage(), e);
-            return null;
-        }
-    }
-
-    public String markPhoneAsVerified(String username, String phone) {
-        try {
-            User user = getUserService().getUser(username);
-            if (user == null) {
-                logger.warn("User {} not found while marking phone verified", username);
-                return "User not found.";
-            }
-
-            // Set the phone number and mark it as verified
-            user.setAttribute(PHONE_NUMBER, phone);
-            user.setAttribute("phoneNumberVerified", Boolean.TRUE);
-            getUserService().updateUser(user);
-
-            logger.info("Phone {} verified and updated for user {}", phone, username);
-            return "Phone " + phone + " verified successfully for user " + username;
-        } catch (Exception e) {
-            logger.error("Error marking phone verified for {}: {}", username, e.getMessage(), e);
-            return "Error: " + e.getMessage();
-        }
-    }
-
-    private String generateSMSOtpCode(int codeLength) {
-        String numbers = "0123456789";
-        SecureRandom random = new SecureRandom();
-        char[] otp = new char[codeLength];
-        for (int i = 0; i < codeLength; i++) {
-            otp[i] = numbers.charAt(random.nextInt(numbers.length()));
-        }
-        return new String(otp);
-    }
-
-    public boolean sendOTPCode(String username, String phone, String verificationMethod) {
-        try {
-            // Get user preferred language from profile
-            User user = getUserService().getUser(username);
-            String lang = null;
-            if (user != null) {
-                Object val = user.getAttribute("lang", true, false);
-                if (val != null) {
-                    lang = val.toString().toLowerCase();
-                }
-            }
-            if (lang == null || lang.isEmpty()) {
-                lang = "en";
-            }
-
-            // Generate OTP
-            String otpCode = generateSMSOtpCode(OTP_LENGTH);
-            otpStore.put(phone, otpCode);
-            logger.info("Generated OTP {} for phone {}", otpCode, phone);
-
-            // Localized message
-            Map<String, String> messages = new HashMap<>();
-
-            messages.put("ar", "رمز التحقق OTP الخاص بك من Phi Wallet هو " + otpCode + ". لا تشاركه مع أي شخص.");
-            messages.put("en", "Your Phi Wallet OTP is " + otpCode + ". Do not share it with anyone.");
-            messages.put("es", "Tu código de Phi Wallet es " + otpCode + ". No lo compartas con nadie.");
-            messages.put("fr", "Votre code Phi Wallet est " + otpCode + ". Ne le partagez avec personne.");
-            messages.put("id", "Kode Phi Wallet Anda adalah " + otpCode + ". Jangan bagikan kepada siapa pun.");
-            messages.put("pt", "O seu código da Phi Wallet é " + otpCode + ". Não o partilhe com ninguém.");
-
-            String message = messages.getOrDefault(lang, messages.get("en"));
-
-            // sendTwilioSms(phone, message, verificationMethod);
-            sendTwilioSms(phone, message, verificationMethod, otpCode, lang);
-
-            logger.info("OTP sent to {} for user {}", phone, username);
-            return true;
-        } catch (Exception ex) {
-            logger.error("Failed to send OTP to {}. Error: {}", phone, ex.getMessage(), ex);
-            return false;
-        }
-    }
-
-     //   private boolean sendTwilioSms(String phone, String message, String verificationMethod) {
- /*  Below method falls back to twilio sdk in the janssen. Can be reverted upon janssen confirmation of sdk upgrade
- 
- private boolean sendTwilioSms(String phone, String message, String verificationMethod, String otpCode, String lang) {
-        try {
-            String fromNumber = getFromNumberForPhone(phone);
-            
-            if (fromNumber == null || fromNumber.trim().isEmpty()) {
-                logger.error("FROM_NUMBER is null or empty, cannot send OTP to {}", phone);
-                return false;
-            }
-            boolean isWhatsApp = "whatsapp".equalsIgnoreCase(verificationMethod);
-            if (isWhatsApp) {
-                String whatsappFrom = flowConfig.get("FROM_NUMBER_WHATSAPP");
-            if (whatsappFrom != null && !whatsappFrom.trim().isEmpty()) {
-                fromNumber = whatsappFrom;
-                }
-            fromNumber = "whatsapp:" + fromNumber;
-            phone = "whatsapp:" + phone;
-            logger.info("Using WhatsApp channel for OTP delivery");
-                }
-                
-            PhoneNumber FROM_NUMBER = new com.twilio.type.PhoneNumber(fromNumber);
-
-            logger.info("Sending from: {}", fromNumber);
-
-            PhoneNumber TO_NUMBER = new com.twilio.type.PhoneNumber(phone);
-
-            logger.info("Sending to: {}", phone);
-
-            Twilio.init(flowConfig.get("ACCOUNT_SID"), flowConfig.get("AUTH_TOKEN"));
-
-           // Message.creator(TO_NUMBER, FROM_NUMBER, message).create();
-            if (isWhatsApp) {
-                String contentSid = getWhatsAppContentSid(lang);
-                if (contentSid != null && !contentSid.trim().isEmpty()) {
-                    Message.creator(TO_NUMBER, FROM_NUMBER, "")
-                    .setContentSid(contentSid)
-                    .setContentVariables("{\"1\":\"" + otpCode + "\"}")
-                    .create();
-    } else {
-        logger.error("No WhatsApp content SID found for language: {}", lang);
-        return false;
-    }
-} else {
-    Message.creator(TO_NUMBER, FROM_NUMBER, message).create();
-}
-
-            logger.info("OTP code has been successfully sent to {}", phone);
-
-            return true;
-        } catch (Exception exception) {
-            logger.error("Error sending OTP code to {}: {}", phone, exception.getMessage(), exception);
-            return false;
-        }
-    }*/
-
-//HTTP method for using setContentsid methods as the current twilio SDK in janssen doesn't support the newer twilio methods
-//Remove this and uncomment the above once the sdk is updated by Gluu team
- private boolean sendTwilioSms(String phone, String message, String verificationMethod, String otpCode, String lang) {
-        try {
-            String fromNumber = getFromNumberForPhone(phone);
-
-            if (fromNumber == null || fromNumber.trim().isEmpty()) {
-                logger.error("FROM_NUMBER is null or empty, cannot send OTP to {}", phone);
-                return false;
-            }
-
-            boolean isWhatsApp = "whatsapp".equalsIgnoreCase(verificationMethod);
-
-            if (isWhatsApp) {
-                String whatsappFrom = flowConfig.get("FROM_NUMBER_WHATSAPP");
-                if (whatsappFrom != null && !whatsappFrom.trim().isEmpty()) {
-                    fromNumber = whatsappFrom;
-                }
-                fromNumber = "whatsapp:" + fromNumber;
-                phone = "whatsapp:" + phone;
-                logger.info("Using WhatsApp channel for OTP delivery");
-
-                String contentSid = getWhatsAppContentSid(lang);
-                if (contentSid == null || contentSid.trim().isEmpty()) {
-                    logger.error("No WhatsApp content SID found for language: {}", lang);
-                    return false;
-                }
-
-                String accountSid = flowConfig.get("ACCOUNT_SID");
-                String authToken = flowConfig.get("AUTH_TOKEN");
-                String credentials = Base64.getEncoder().encodeToString(
-                    (accountSid + ":" + authToken).getBytes(java.nio.charset.StandardCharsets.UTF_8)
-                );
-
-                String encodedTo = java.net.URLEncoder.encode(phone, "UTF-8");
-                String encodedFrom = java.net.URLEncoder.encode(fromNumber, "UTF-8");
-                String encodedSid = java.net.URLEncoder.encode(contentSid, "UTF-8");
-                String encodedVars = java.net.URLEncoder.encode("{\"1\":\"" + otpCode + "\"}", "UTF-8");
-                String formBody = "To=" + encodedTo + "&From=" + encodedFrom + "&ContentSid=" + encodedSid + "&ContentVariables=" + encodedVars;
-
-
-                HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create("https://api.twilio.com/2010-04-01/Accounts/" + accountSid + "/Messages.json"))
-                    .header("Authorization", "Basic " + credentials)
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .POST(HttpRequest.BodyPublishers.ofString(formBody))
-                    .build();
-
-                HttpResponse<String> response = HttpClient.newHttpClient()
-                    .send(request, HttpResponse.BodyHandlers.ofString());
-
-                logger.info("Twilio WhatsApp API response: {} {}", response.statusCode(), response.body());
-
-                if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                    logger.error("WhatsApp send failed: {}", response.body());
-                    return false;
-                }
-                        } else {
-                // SMS via raw HTTP — avoids the Twilio SDK and its Apache HttpClient 5
-                // dependency, which isn't on the Jans classpath (the NoClassDefFoundError source).
-                String accountSid = flowConfig.get("ACCOUNT_SID");
-                String authToken = flowConfig.get("AUTH_TOKEN");
-                String credentials = Base64.getEncoder().encodeToString(
-                    (accountSid + ":" + authToken).getBytes(java.nio.charset.StandardCharsets.UTF_8)
-                );
-
-                String encodedTo = java.net.URLEncoder.encode(phone, "UTF-8");
-                String encodedFrom = java.net.URLEncoder.encode(fromNumber, "UTF-8");
-                String encodedBody = java.net.URLEncoder.encode(message, "UTF-8");
-                String formBody = "To=" + encodedTo + "&From=" + encodedFrom + "&Body=" + encodedBody;
-
-                HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create("https://api.twilio.com/2010-04-01/Accounts/" + accountSid + "/Messages.json"))
-                    .header("Authorization", "Basic " + credentials)
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .POST(HttpRequest.BodyPublishers.ofString(formBody))
-                    .build();
-                HttpResponse<String> response = HttpClient.newHttpClient()
-                    .send(request, HttpResponse.BodyHandlers.ofString());
-
-                logger.info("Twilio SMS API response: {} {}", response.statusCode(), response.body());
-                if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                    logger.error("SMS send failed: {}", response.body());
-                    return false;
-                }
-            }
-
-            logger.info("OTP code has been successfully sent to {}", phone);
-            return true;
-        } catch (Throwable t) {
-            // Throwable (not just Exception) so a NoClassDefFoundError from any residual SDK
-            // class-loading surfaces as a clean false return instead of crashing the engine.
-            logger.error("Error sending OTP code to {}. class={} message={}", phone, t.getClass().getName(), t.getMessage(), t);
-            return false;
-        }
-    }
-
-    private String getWhatsAppContentSid(String lang) {
-        String suffix = (lang != null && !lang.isEmpty()) ? lang.toUpperCase() : "EN";
-        String sid = flowConfig.get("WHATSAPP_CONTENT_SID_" + suffix);
-        if (sid == null || sid.trim().isEmpty()) {
-            logger.info("No WhatsApp SID for language {}, falling back to EN", suffix);
-            sid = flowConfig.get("WHATSAPP_CONTENT_SID_EN");
-        }
-        return sid;
-    }
-
-    /**
-     * Determines which FROM_NUMBER to use based on the phone number's country code.
-     * Priority: 1) Countries in US_COUNTRY_CODES use FROM_NUMBER_US, 
-     *          2) Countries in RESTRICTED_COUNTRY_CODES use FROM_NUMBER_RESTRICTED_COUNTRIES,
-     *          3) All others use default FROM_NUMBER.
-     */
-    private String getFromNumberForPhone(String phone) {
-        try {
-            logger.info("=== getFromNumberForPhone START: phone='{}' ===", phone);
-            String defaultFromNumber = flowConfig.get("FROM_NUMBER");
-            String usCountryCodes = flowConfig.get("US_COUNTRY_CODES");
-            String restrictedCodes = flowConfig.get("RESTRICTED_COUNTRY_CODES");
-            
-            if (defaultFromNumber == null || defaultFromNumber.trim().isEmpty()) {
-                logger.error("FROM_NUMBER not configured");
-                return null;
-            }
-            
-            // Parse US country codes for matching
-            Set<String> usCountrySet = new HashSet<>();
-            if (usCountryCodes != null && !usCountryCodes.trim().isEmpty()) {
-                usCountrySet = Arrays.stream(usCountryCodes.split(","))
-                        .map(String::trim)
-                        .filter(s -> !s.isEmpty())
-                        .collect(Collectors.toSet());
-            }
-            logger.info("US_COUNTRY_CODES from config: '{}' -> parsed to: {}", usCountryCodes, usCountrySet);
-            
-            // Parse restricted country codes for matching
-            Set<String> restrictedSet = new HashSet<>();
-            if (restrictedCodes != null && !restrictedCodes.trim().isEmpty()) {
-                restrictedSet = Arrays.stream(restrictedCodes.split(","))
-                        .map(String::trim)
-                        .filter(s -> !s.isEmpty())
-                        .collect(Collectors.toSet());
-            }
-            
-            // Combine both sets for accurate country code extraction
-            Set<String> allKnownCodes = new HashSet<>();
-            allKnownCodes.addAll(usCountrySet);
-            allKnownCodes.addAll(restrictedSet);
-            
-            // Extract country code from phone number
-            String countryCode = extractCountryCode(phone, allKnownCodes);
-            logger.info("Phone: '{}' -> Extracted country code: '{}'", phone, countryCode);
-            
-            if (countryCode == null || countryCode.isEmpty()) {
-                logger.info("No country code extracted, using default sender");
-                return defaultFromNumber;
-            }
-
-            // Priority 1: Check if country code is in US_COUNTRY_CODES - use US-specific sender
-            logger.info("Checking if country code '{}' is in US_COUNTRY_CODES: {}", countryCode, usCountrySet);
-            logger.info("usCountrySet.size(): {}, usCountrySet.contains('{}'): {}", usCountrySet.size(), countryCode, usCountrySet.contains(countryCode));
-            if (usCountrySet.contains(countryCode)) {
-                String usFromNumber = flowConfig.get("FROM_NUMBER_US");
-                logger.info("Retrieved FROM_NUMBER_US from config: '{}'", usFromNumber);
-                
-                if (usFromNumber != null && !usFromNumber.trim().isEmpty()) {
-                    logger.info("Using US-specific sender {} for country code {}", usFromNumber, countryCode);
-                    return usFromNumber;
-                }
-            }
-
-            // Priority 2: Check if country code is in restricted list
-            logger.info("Checking if country code '{}' is in restricted list: {}", countryCode, restrictedSet);
-            if (restrictedSet.contains(countryCode)) {
-                String restrictedFromNumber = flowConfig.get("FROM_NUMBER_RESTRICTED_COUNTRIES");
-                
-                if (restrictedFromNumber != null && !restrictedFromNumber.trim().isEmpty()) {
-                    logger.info("Using restricted sender {} for country code {}", restrictedFromNumber, countryCode);
-                    return restrictedFromNumber;
-                }
-            }
-
-            logger.info("No matching category found, returning default sender: {}", defaultFromNumber);
-            return defaultFromNumber;
-        } catch (Exception ex) {
-            logger.error("Error in getFromNumberForPhone: {}", ex.getMessage(), ex);
-            return flowConfig.get("FROM_NUMBER");
-        }
-    }
-
-    /**
-     * Extract country code from phone number by matching against known codes.
-     * Returns 1-digit code "1" or 2-3 digit country code.
-     */
-    private String extractCountryCode(String phone, Set<String> knownCodes) {
-        logger.info("extractCountryCode: input phone='{}'", phone);
-        
-        if (phone == null || phone.trim().isEmpty()) {
-            return null;
-        }
-
-        String cleaned = phone.startsWith("+") ? phone.substring(1) : phone;
-        logger.info("extractCountryCode: after removing +, cleaned='{}'", cleaned);
-        
-        if (cleaned.length() < 2) {
-            return null;
-        }
-
-        // Handle code "1" first (US/Canada and territories)
-        boolean isDigit = cleaned.length() > 1 && Character.isDigit(cleaned.charAt(1));
-        logger.info("extractCountryCode: startsWith('1')? {}, length > 1? {}, charAt(1) is digit? {}", 
-                    cleaned.startsWith("1"), cleaned.length() > 1, isDigit);
-        
-        if (cleaned.startsWith("1") && cleaned.length() > 1 && Character.isDigit(cleaned.charAt(1))) {
-            logger.info("extractCountryCode: returning '1'");
-            return "1";
-        }
-        
-        // Try 3-digit codes ONLY if they're in our knownCodes list
-        if (cleaned.length() >= 3 && knownCodes != null && !knownCodes.isEmpty()) {
-            String threeDigit = cleaned.substring(0, 3);
-            if (knownCodes.contains(threeDigit)) {
-                return threeDigit;
-            }
-        }
-        
-        // Default: Extract 2-digit country code
-        return cleaned.substring(0, 2);
-    }
-
-    public boolean validateOTPCode(String phone, String code) {
-        try {
-            String storedCode = otpStore.getOrDefault(phone, "NULL");
-            logger.info("User submitted code: {} — Stored code: {}", code, storedCode);
-            if (storedCode.equalsIgnoreCase(code)) {
-                otpStore.remove(phone); // remove after successful validation
-                return true;
-            }
-            return false;
-        } catch (Exception ex) {
-            logger.error("Error validating OTP {} for phone {}: {}", code, phone, ex.getMessage(), ex);
-            return false;
-        }
-    }
-
-    public String getUserInumByUsername(String username) {
-        User user = getUser(UID, username);
-        boolean local = user != null;
-        LogUtils.log("There is % local account for %", local ? "a" : "no", username);
-
-        if (local) {
-            String inum = getSingleValuedAttr(user, INUM_ATTR);
-            return inum;
-        }
-
-        return null; // or return "" if you prefer
-    }
-
 }
