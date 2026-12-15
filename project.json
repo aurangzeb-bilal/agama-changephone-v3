@@ -15,7 +15,8 @@
     ],
     "noDirectLaunch": [],
     "configs": {
-        "org.gluu.agama.change.smsotp": {}
+        "org.gluu.agama.change.smsotp": {},
+        "org.gluu.agama.change.phonenumber": {}
     },
     "name": "agama-change-phonenumber-v3"
 }
