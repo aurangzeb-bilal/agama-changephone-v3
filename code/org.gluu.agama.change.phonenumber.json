@@ -2084,8 +2084,8 @@
 			"id": "finishNode-1d22e539-4da0-4713-8d17-0216c1a76a3e",
 			"type": "finishNode",
 			"position": {
-				"x": 5780,
-				"y": 370
+				"x": 6518.259595244679,
+				"y": 124.43154516071723
 			},
 			"data": {
 				"id": "finishNode-1d22e539-4da0-4713-8d17-0216c1a76a3e",
@@ -2103,7 +2103,7 @@
 					"hasComment": false,
 					"comment": "",
 					"flowfilename": "",
-					"returnVariable": "\"ExceededResendAttempts\"",
+					"returnVariable": "ExceededResendAttempts",
 					"finishMode": "withFailure",
 					"nodeIcon": "material-symbols:line-end-square-rounded"
 				}
@@ -2111,7 +2111,9 @@
 			"measured": {
 				"width": 170,
 				"height": 123
-			}
+			},
+			"selected": true,
+			"dragging": false
 		},
 		{
 			"id": "logNode-77f6a9eb-a52f-4a32-b4e3-bc81889e62a1",
@@ -2634,7 +2636,7 @@
 				"width": 170,
 				"height": 123
 			},
-			"selected": true
+			"selected": false
 		},
 		{
 			"id": "logNode-d44c7969-8d98-4c4e-8c06-74aee674f98a",
