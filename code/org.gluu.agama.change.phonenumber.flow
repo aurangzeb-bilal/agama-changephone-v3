@@ -14,8 +14,8 @@ Repeat 2 times max
      tokenPage.errorMessage = owner.errorMessage
 When owner.valid is false
      Log "@warn Phone update ended without a valid access token"
-     it_nhpmz = {success:false, error: "ExceededTheNumberOfAttemptsAllowed"}
-     Finish it_nhpmz
+     it_zzypb = {success:false, error: "ExceededTheNumberOfAttemptsAllowed"}
+     Finish it_zzypb
 Log "@info Phone update started for user %" owner.inum
 inum = owner.inum
 userName = owner.uid
@@ -30,12 +30,12 @@ Repeat 6 times max
      passwordPage.errorMessage = passwordCheck.errorMessage
      When passwordCheck.fatal is true
           Log "@warn Phone update stopped at the password step for user %" inum
-          it_dajid = {success:false, error: "ExceededTheNumberOfAttemptsAllowed"}
-          Finish it_dajid
+          it_eexip = {success:false, error: "ExceededTheNumberOfAttemptsAllowed"}
+          Finish it_eexip
 When passwordCheck.ok is false
      Log "@warn Password attempts used up for user %" inum
-     it_htjml = {success:false, error: "ExceededTheNumberOfAttemptsAllowed"}
-     Finish it_htjml
+     it_mnrzy = {success:false, error: ""ExceededTheNumberOfAttemptsAllowed""}
+     Finish it_mnrzy
 Log "@info Password confirmed for user %" inum
 phonePage = {}
 Repeat 3 times max
@@ -48,13 +48,13 @@ Repeat 3 times max
      phonePage.errorMessage = phoneCheck.errorMessage
      When phoneCheck.fatal is true
           Log "@warn Phone update stopped at the number step for user %" inum
-          stopError = phoneCheck.error
-          it_fvdhw = {success:false, error: "stopError"}
-          Finish it_fvdhw
+          When phoneCheck.error is "ExceededResendAttempts"
+               it_terhu = {success:false, error: "ExceededTheNumberOfAttemptsAllowed"}
+               Finish it_terhu
 When phoneCheck.ok is false
      Log "@warn Number attempts used up for user %" inum
-     it_azxcx = {success:false, error: "ExceededTheNumberOfAttemptsAllowed"}
-     Finish it_azxcx
+     it_tnypd = {success:false, error: "ExceededTheNumberOfAttemptsAllowed"}
+     Finish it_tnypd
 Log "@info Code sent to the new number for user %" inum
 phone = phoneCheck.phone
 otpCode = phoneCheck.code
@@ -73,8 +73,8 @@ Repeat 8 times max
           Otherwise
                When resent.limited is true
                     Log "@warn Code message limit reached for user %" inum
-                    it_kjwpr = {success:false, error: "ExceededResendAttempts"}
-                    Finish it_kjwpr
+                    it_eaicx = {success:false, error: "ExceededResendAttempts"}
+                    Finish it_eaicx
                Log "@warn A new code could not be sent for user %" inum
                otpPage = {}
                otpPage.errorMessage = resent.message
@@ -90,16 +90,16 @@ Repeat 8 times max
                     sentNotice = Call phoneUpdateService notifyPhoneChanged change.email change.lang
                     synced = Call phoneUpdateService syncBackend inum
                     acknowledgementInput = RRF "acknowledgement.ftlh" 
-                    it_bvyec = {success:true, data: { userId: userName}}
-                    Finish it_bvyec
+                    it_gsffq = {success:true, data: { userId: userName}}
+                    Finish it_gsffq
                Otherwise
                     Log "@error Phone update could not be saved for user %" inum
-                    it_vdldp = {success:false, error: "UserUpdateFailed"}
-                    Finish it_vdldp
+                    it_ckspb = {success:false, error: "UserUpdateFailed"}
+                    Finish it_ckspb
           Otherwise
                Log "@info Wrong code entered by user %" inum
                otpPage = {}
                otpPage.errorMessage = codeCheck.errorMessage
 Log "@warn Code attempts used up for user %" inum
-it_zvtkh = {success:false, error: "ExceededTheNumberOfAttemptsAllowed"}
-Finish it_zvtkh
+it_kbgsu = {success:false, error: "ExceededTheNumberOfAttemptsAllowed"}
+Finish it_kbgsu
