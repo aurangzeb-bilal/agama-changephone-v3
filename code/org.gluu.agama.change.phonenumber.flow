@@ -1,0 +1,105 @@
+Flow org.gluu.agama.change.phonenumber
+     Basepath ""
+     Timeout 900 seconds
+     Configs conf
+phoneUpdateService = Call org.gluu.agama.change.users.UserphoneUpdate#getInstance conf
+tokenPage = {}
+Repeat 2 times max
+     //  Access token
+     searchUserInput = RRF "searchUser.ftlh" tokenPage
+     owner = Call phoneUpdateService resolveTokenOwner searchUserInput.access_token searchUserInput.uid
+     searchUserInput = {}
+     Quit When owner.valid is true
+     Log "@warn Phone update refused at the token check"
+     tokenPage.errorMessage = owner.errorMessage
+When owner.valid is false
+     Log "@warn Phone update ended without a valid access token"
+     it_blkot = {success:false, error: ""ExceededTheNumberOfAttemptsAllowed""}
+     Finish it_blkot
+Log "@info Phone update started for user %" owner.inum
+inum = owner.inum
+userName = owner.uid
+passwordPage = {}
+Repeat 6 times max
+     //  Current password
+     passwordInput = RRF "confirmPassword.ftlh" passwordPage
+     passwordCheck = Call phoneUpdateService verifyPassword inum passwordInput.password
+     passwordInput = {}
+     Quit When passwordCheck.ok is true
+     Log "@info Password step failed for user %" inum
+     passwordPage.errorMessage = passwordCheck.errorMessage
+     When passwordCheck.fatal is true
+          Log "@warn Phone update stopped at the password step for user %" inum
+          it_lodul = {success:false, error: ""ExceededTheNumberOfAttemptsAllowed""}
+          Finish it_lodul
+When passwordCheck.ok is false
+     Log "@warn Password attempts used up for user %" inum
+     it_kzvln = {success:false, error: ""ExceededTheNumberOfAttemptsAllowed""}
+     Finish it_kzvln
+Log "@info Password confirmed for user %" inum
+phonePage = {}
+Repeat 3 times max
+     //  New phone number. A code is sent when the number is accepted.
+     phoneInput = RRF "InputMobileNumber.ftlh" phonePage
+     phoneCheck = Call phoneUpdateService startPhoneVerification inum phoneInput.phoneNumber phoneInput.verificationMethod
+     verificationMethod = phoneInput.verificationMethod
+     Quit When phoneCheck.ok is true
+     Log "@info New number step failed for user %" inum
+     phonePage.errorMessage = phoneCheck.errorMessage
+     When phoneCheck.fatal is true
+          Log "@warn Phone update stopped at the number step for user %" inum
+          stopError = phoneCheck.error
+          it_igrzz = {success:false, error: "stopError"}
+          Finish it_igrzz
+When phoneCheck.ok is false
+     Log "@warn Number attempts used up for user %" inum
+     it_dlyje = {success:false, error: ""ExceededTheNumberOfAttemptsAllowed""}
+     Finish it_dlyje
+Log "@info Code sent to the new number for user %" inum
+phone = phoneCheck.phone
+otpCode = phoneCheck.code
+otpPage = {}
+Repeat 8 times max
+     //  Code
+     otpCreds = RRF "smsOtp.ftlh" otpPage
+     When otpCreds.hasRequestedNewCode is "yes"
+          Log "@info User % asked for a new code" inum
+          resent = Call phoneUpdateService issuePhoneOtp inum phone verificationMethod
+          When resent.sent is true
+               Log "@info New code sent for user %" inum
+               otpCode = resent.code
+               otpPage = {}
+               otpPage.infoMessage = resent.message
+          Otherwise
+               When resent.limited is true
+                    Log "@warn Code message limit reached for user %" inum
+                    it_bzogm = {success:false, error: ""ExceededResendAttempts""}
+                    Finish it_bzogm
+               Log "@warn A new code could not be sent for user %" inum
+               otpPage = {}
+               otpPage.errorMessage = resent.message
+     Otherwise
+          Log "@info Code submitted by user %" inum
+          codeCheck = Call phoneUpdateService checkOtp otpCode otpCreds.code
+          When codeCheck.ok is true
+               //  Update the phone number
+               change = Call phoneUpdateService applyPhoneChange inum phone
+               When change.ok is true
+                    Log "@info Phone updated for user %" inum
+                    //  Notify the account email and sync the backend
+                    sentNotice = Call phoneUpdateService notifyPhoneChanged change.email change.lang
+                    synced = Call phoneUpdateService syncBackend inum
+                    acknowledgementInput = RRF "acknowledgement.ftlh" 
+                    it_yiswn = {success:true, data: { userId: userName}}
+                    Finish it_yiswn
+               Otherwise
+                    Log "@error Phone update could not be saved for user %" inum
+                    it_ajfkw = {success:false, error: ""UserUpdateFailed""}
+                    Finish it_ajfkw
+          Otherwise
+               Log "@info Wrong code entered by user %" inum
+               otpPage = {}
+               otpPage.errorMessage = codeCheck.errorMessage
+Log "@warn Code attempts used up for user %" inum
+it_sqxns = {success:false, error: ""ExceededTheNumberOfAttemptsAllowed""}
+Finish it_sqxns
