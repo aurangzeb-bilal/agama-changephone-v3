@@ -489,7 +489,7 @@ public class PhonenumberUpdate extends UserphoneUpdate {
             return true;
         }
 
-        Map<String, Object> verdict = XerobeeClient.check(flowConfig, null, phone, "change_phone");
+        Map<String, Object> verdict = XerobeeClient.check(flowConfig, null, phone, "change_phone", XerobeeClient.clientIp());
         if (verdict.get("error") != null) {
             LogUtils.log("Phone update: Xerobee check failed for user %: %", uid, verdict.get("error"));
         }

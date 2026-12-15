@@ -8,6 +8,9 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 
+import io.jans.service.cdi.util.CdiUtil;
+import jakarta.servlet.http.HttpServletRequest;
+
 /**
  * Calls the Xerobee check API from an Agama flow.
  *
@@ -36,6 +39,14 @@ public class XerobeeClient {
      *   error        String   set only when Xerobee could not be reached or rejected the request
      */
     public static Map<String, Object> check(Map<String, String> config, String email, String phone, String context) {
+        return check(config, email, phone, context, null);
+    }
+
+    /**
+     * Same as above, and also sends the caller's IP address. Pass the value of
+     * clientIp(); a null or empty ip is left out of the request.
+     */
+    public static Map<String, Object> check(Map<String, String> config, String email, String phone, String context, String ip) {
         Map<String, Object> result = new HashMap<>();
         String failOpenSetting = config.get("XEROBEE_FAIL_OPEN");
         boolean failOpen = failOpenSetting == null || !failOpenSetting.trim().equalsIgnoreCase("false");
@@ -51,6 +62,7 @@ public class XerobeeClient {
             appendField(body, "email", email);
             appendField(body, "phone", phone);
             appendField(body, "context", context);
+            appendField(body, "ip", ip);
             body.append("}");
 
             String url = baseUrl.replaceAll("/+\\z", "") + "/v1/check";
@@ -86,6 +98,37 @@ public class XerobeeClient {
             result.put("phoneReason", null);
             result.put("error", String.valueOf(e.getMessage()));
             return result;
+        }
+    }
+
+    /**
+     * The caller's IP address for the request being handled, or null when it
+     * cannot be read. Never throws.
+     *
+     * The load balancer appends "client, balancer" to X-Forwarded-For, so the
+     * caller is the entry before the last one. Anything further left was sent
+     * by the caller and is not trusted.
+     */
+    public static String clientIp() {
+        try {
+            HttpServletRequest request = CdiUtil.bean(HttpServletRequest.class);
+            if (request == null) {
+                return null;
+            }
+
+            String forwarded = request.getHeader("X-Forwarded-For");
+            if (forwarded != null && !forwarded.trim().isEmpty()) {
+                String[] parts = forwarded.split(",");
+                String candidate = parts.length >= 2 ? parts[parts.length - 2].trim() : parts[0].trim();
+                if (candidate.matches("[0-9A-Fa-f:.]{3,45}")) {
+                    return candidate;
+                }
+            }
+
+            String remote = request.getRemoteAddr();
+            return (remote == null || remote.trim().isEmpty()) ? null : remote.trim();
+        } catch (Throwable t) {
+            return null;
         }
     }
 
